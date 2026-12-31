@@ -10,8 +10,12 @@ if ('serviceWorker' in navigator) {
   });
 }
 
-const PRAYERS_JSON_URL = "https://raw.githubusercontent.com/naqiuddinihsan/waktusolatbwn/main/data/brunei_prayers.json";
-const FADHILAT_JSON_URL = "https://raw.githubusercontent.com/naqiuddinihsan/waktusolatbwn/main/data/fadhilat.json";
+const DATA_REMOTE_BASE = "https://raw.githubusercontent.com/naqiuddinihsan/waktusolatbwn/main/data/";
+const WAKTU_SOLAT_DATA_FILE = "waktu_solat.json";
+const ARCHIVE_DATA_DIR = "prayer_data/bn-brunei/";
+const FADHILAT_DATA_FILE = "fadhilat.json";
+
+const loadedYearPromises = {};
 
 let currentLang = "ms";
 let visualsEnabled = localStorage.getItem('bwn_visuals') === 'true';
@@ -261,7 +265,7 @@ function handleDateChange(e) {
   if (e.target.value) {
     isTrackingToday = false; // Disable auto-rollover when user manually picks a date
     const [y, m, d] = e.target.value.split('-');
-    selectedDate = new Date(y, m - 1, d);
+    selectedDate = new Date(Number(y), Number(m) - 1, Number(d));
     animateDateUpdate();
   }
 }
@@ -285,25 +289,30 @@ function animateDateUpdate() {
 }
 
 function applyDatePickerLimits() {
-  const keys = Object.keys(fullYearSchedule).filter(k => k !== 'metadata');
+  const keys = Object.keys(fullYearSchedule).filter(k => /^\d{2}-\d{2}-\d{4}$/.test(k));
+  const candidates = [];
+
   if (keys.length > 0) {
     const parsedDates = keys.map(k => {
       const [d, m, y] = k.split('-');
-      return new Date(y, m - 1, d);
-    });
-    parsedDates.sort((a, b) => a - b);
-    
-    const formatForInput = (dateObj) => {
-      const y = dateObj.getFullYear();
-      const m = String(dateObj.getMonth() + 1).padStart(2, '0');
-      const d = String(dateObj.getDate()).padStart(2, '0');
       return `${y}-${m}-${d}`;
-    };
-    
+    });
+    parsedDates.sort();
+    candidates.push(parsedDates[0], parsedDates[parsedDates.length - 1]);
+  }
+
+  const meta = fullYearSchedule && fullYearSchedule.metadata;
+  if (meta) {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(meta.min_date || "")) candidates.push(meta.min_date);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(meta.max_date || "")) candidates.push(meta.max_date);
+  }
+
+  if (candidates.length > 0) {
+    candidates.sort();
     const input = document.getElementById("native-date-input");
     if (input) {
-      input.min = formatForInput(parsedDates[0]);
-      input.max = formatForInput(parsedDates[parsedDates.length - 1]);
+      input.min = candidates[0];
+      input.max = candidates[candidates.length - 1];
     }
   }
 }
@@ -319,7 +328,13 @@ function syncScheduleToSelectedDate() {
     cachedSchedule = fullYearSchedule[dateKey];
     hijrahString = fullYearSchedule[dateKey].date_hijrah || hijrahString;
   } else {
-    console.warn("Offline/Missing data for chosen date: " + dateKey);
+    if (fullYearSchedule && Object.keys(fullYearSchedule).length > 0 && !loadedYearPromises[year]) {
+      loadYearArchive(year).then(loaded => {
+        if (loaded) syncScheduleToSelectedDate();
+      });
+    } else {
+      console.warn("Offline/Missing data for chosen date: " + dateKey);
+    }
     cachedSchedule = {
       imsak: "--:--", subuh: "--:--", syuruk: "--:--", duha: "--:--",
       zuhur: "--:--", asar: "--:--", maghrib: "--:--", isya: "--:--"
@@ -692,19 +707,93 @@ function setDateHeaders() {
   setText("ns-date-2", gregorianStr); 
 }
 
-function fetchRemoteData() {
-  const prayerReq = fetch(PRAYERS_JSON_URL)
-    .then(r => { if (!r.ok) throw new Error("Prayer fetch failed"); return r.json(); })
-    .catch(e => null);
+async function fetchDataJson(filename) {
+  const localUrl = `./data/${filename}`;
+  const remoteUrl = `${DATA_REMOTE_BASE}${filename}`;
+  try {
+    const res = await fetch(localUrl);
+    if (res.ok) return await res.json();
+  } catch (e) {}
+  try {
+    const res = await fetch(remoteUrl);
+    if (res.ok) return await res.json();
+  } catch (e) {}
+  return null;
+}
 
-  const fadhilatReq = fetch(FADHILAT_JSON_URL)
-    .then(r => { if (!r.ok) throw new Error("Fadhilat fetch failed"); return r.json(); })
-    .catch(e => null);
+function mergePrayerSchedules(datasets) {
+  const merged = {};
+  let latestUpdated = null;
+  let minDate = null;
+  let maxDate = null;
+  const legacyYears = new Set();
+
+  datasets.forEach(data => {
+    if (!data || typeof data !== 'object') return;
+    Object.keys(data).forEach(key => {
+      if (/^\d{2}-\d{2}-\d{4}$/.test(key) && data[key]) {
+        merged[key] = data[key];
+      }
+    });
+    if (data.metadata) {
+      if (data.metadata.last_updated) {
+        const ts = Date.parse(data.metadata.last_updated);
+        if (!isNaN(ts) && (latestUpdated === null || ts > latestUpdated.ts)) {
+          latestUpdated = { ts, iso: data.metadata.last_updated };
+        }
+      }
+      if (/^\d{4}-\d{2}-\d{2}$/.test(data.metadata.min_date || "")) {
+        if (!minDate || data.metadata.min_date < minDate) minDate = data.metadata.min_date;
+      }
+      if (/^\d{4}-\d{2}-\d{2}$/.test(data.metadata.max_date || "")) {
+        if (!maxDate || data.metadata.max_date > maxDate) maxDate = data.metadata.max_date;
+      }
+      if (Array.isArray(data.metadata.legacy_years)) {
+        data.metadata.legacy_years.forEach(y => legacyYears.add(Number(y)));
+      }
+    }
+  });
+
+  if (latestUpdated || minDate || maxDate || legacyYears.size > 0) {
+    merged.metadata = {};
+    if (latestUpdated) merged.metadata.last_updated = latestUpdated.iso;
+    if (minDate) merged.metadata.min_date = minDate;
+    if (maxDate) merged.metadata.max_date = maxDate;
+    if (legacyYears.size > 0) merged.metadata.legacy_years = Array.from(legacyYears).sort((a, b) => a - b);
+  }
+  return merged;
+}
+
+function loadYearArchive(year) {
+  if (loadedYearPromises[year]) return loadedYearPromises[year];
+
+  const req = fetchDataJson(`${ARCHIVE_DATA_DIR}bwn_waktu_solat_${year}.json`)
+    .then(yearData => {
+      if (!yearData || !Object.keys(yearData).some(k => /^\d{2}-\d{2}-\d{4}$/.test(k))) {
+        return false;
+      }
+      fullYearSchedule = mergePrayerSchedules([fullYearSchedule, yearData]);
+      applyDatePickerLimits();
+      return true;
+    })
+    .catch(() => false);
+
+  loadedYearPromises[year] = req;
+  return req;
+}
+
+function fetchRemoteData() {
+  Object.keys(loadedYearPromises).forEach(y => {
+    delete loadedYearPromises[y];
+  });
+
+  const prayerReq = fetchDataJson(WAKTU_SOLAT_DATA_FILE);
+  const fadhilatReq = fetchDataJson(FADHILAT_DATA_FILE);
 
   return Promise.all([prayerReq, fadhilatReq])
     .then(([prayers, fadhilat]) => {
-      if (prayers) { 
-        fullYearSchedule = prayers; 
+      if (prayers && Object.keys(prayers).some(k => /^\d{2}-\d{2}-\d{4}$/.test(k))) { 
+        fullYearSchedule = mergePrayerSchedules([fullYearSchedule, prayers]);
         applyDatePickerLimits();
       } else { 
         console.warn("Prayer data empty/failed."); 
@@ -961,7 +1050,17 @@ function bindEvents() {
   if (resetBtn) resetBtn.addEventListener('click', resetDateToToday);
   
   const dateInput = document.getElementById('native-date-input');
-  if (dateInput) dateInput.addEventListener('change', handleDateChange);
+  if (dateInput) {
+    dateInput.addEventListener('change', handleDateChange);
+    dateInput.addEventListener('click', (e) => {
+      if (typeof dateInput.showPicker === 'function') {
+        try {
+          dateInput.showPicker();
+          e.preventDefault();
+        } catch (err) {}
+      }
+    });
+  }
 
   document.querySelectorAll('.modal-close-btn').forEach(btn => {
     btn.addEventListener('click', (e) => { 

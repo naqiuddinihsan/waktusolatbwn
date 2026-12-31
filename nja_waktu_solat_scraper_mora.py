@@ -135,17 +135,76 @@ def extract_prayer_times():
     # CRITICAL FAILSAFE: Do not overwrite if scraping failed
     if len(structured_json) == 0:
         print("CRITICAL ERROR: No data scraped. The KHEU website structure may have changed, or the table is empty.")
-        print("Aborting script to protect existing 'brunei_prayers.json' from being wiped.")
+        print("Aborting script to protect existing 'waktu_solat.json' from being wiped.")
         sys.exit(1)
 
     brunei_tz = timezone(timedelta(hours=8))
-    structured_json["metadata"] = {"last_updated": datetime.now(brunei_tz).isoformat()}
+    last_updated = datetime.now(brunei_tz).isoformat()
+    structured_json["metadata"] = {"last_updated": last_updated}
 
-    os.makedirs("data", exist_ok=True)
-    json_file = "data/brunei_prayers.json"
-    print(f"Saving bulletproof structured data to {json_file}...")
-    with open(json_file, mode="w", encoding="utf-8") as f:
+    archive_dir = os.path.join("data", "prayer_data", "bn-brunei")
+    os.makedirs(archive_dir, exist_ok=True)
+    year_file = os.path.join(archive_dir, f"bwn_waktu_solat_{year}.json")
+    print(f"Saving {year} prayer data to {year_file}...")
+    with open(year_file, mode="w", encoding="utf-8") as f:
         json.dump(structured_json, f, indent=2, ensure_ascii=False)
+
+    target_year_int = int(year)
+    active_years = {target_year_int - 1, target_year_int}
+    json_file = os.path.join("data", "waktu_solat.json")
+    merged_json = {}
+
+    if os.path.exists(json_file):
+        try:
+            with open(json_file, mode="r", encoding="utf-8") as f:
+                existing = json.load(f)
+            for k, v in existing.items():
+                if re.match(r'^\d{2}-\d{2}-\d{4}$', k) and int(k.split('-')[2]) in active_years:
+                    merged_json[k] = v
+        except Exception as e:
+            print(f"Warning: could not read existing {json_file}: {e}")
+
+    prev_archive = os.path.join(archive_dir, f"bwn_waktu_solat_{target_year_int - 1}.json")
+    if os.path.exists(prev_archive):
+        try:
+            with open(prev_archive, mode="r", encoding="utf-8") as f:
+                prev_data = json.load(f)
+            for k, v in prev_data.items():
+                if re.match(r'^\d{2}-\d{2}-\d{4}$', k) and k not in merged_json:
+                    merged_json[k] = v
+        except Exception as e:
+            print(f"Warning: could not read {prev_archive}: {e}")
+
+    for k, v in structured_json.items():
+        if k != "metadata":
+            merged_json[k] = v
+
+    all_years = set(active_years)
+    all_iso_dates = [f"{k[6:10]}-{k[3:5]}-{k[0:2]}" for k in merged_json if re.match(r'^\d{2}-\d{2}-\d{4}$', k)]
+    for fname in os.listdir(archive_dir):
+        m_yr = re.match(r'^bwn_waktu_solat_(\d{4})\.json$', fname)
+        if m_yr:
+            yr_num = int(m_yr.group(1))
+            all_years.add(yr_num)
+            try:
+                with open(os.path.join(archive_dir, fname), mode="r", encoding="utf-8") as f:
+                    arch = json.load(f)
+                for k in arch:
+                    if re.match(r'^\d{2}-\d{2}-\d{4}$', k):
+                        all_iso_dates.append(f"{k[6:10]}-{k[3:5]}-{k[0:2]}")
+            except Exception:
+                pass
+
+    merged_json["metadata"] = {
+        "last_updated": last_updated,
+        "min_date": min(all_iso_dates) if all_iso_dates else f"{target_year_int}-01-01",
+        "max_date": max(all_iso_dates) if all_iso_dates else f"{target_year_int}-12-31",
+        "legacy_years": sorted(all_years),
+    }
+
+    print(f"Saving rolling active window ({sorted(active_years)}) to {json_file}...")
+    with open(json_file, mode="w", encoding="utf-8") as f:
+        json.dump(merged_json, f, indent=2, ensure_ascii=False)
         
     print("Extraction complete. Safely updated with new data.")
 

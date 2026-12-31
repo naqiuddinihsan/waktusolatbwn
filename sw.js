@@ -4,14 +4,16 @@ Version: 0.16.31
 Description: Service worker cache bump securing the removal of the redundant Nightstand countdown page.
 */
 
-const CACHE_NAME = 'waktu-solat-v0.16.31';
+const CACHE_NAME = 'waktu-solat-v0.16.34';
 const ASSETS = [
   './',
   './index.html',
   './styles.css',
   './script.js',
   './manifest.json',
-  './icon.svg'
+  './icon.svg',
+  './data/waktu_solat.json',
+  './data/fadhilat.json'
 ];
 
 self.addEventListener('install', (e) => {
@@ -32,13 +34,15 @@ self.addEventListener('activate', (e) => {
 });
 
 self.addEventListener('fetch', (e) => {
+  if (e.request.method !== 'GET' || !e.request.url.startsWith('http')) return;
   e.respondWith(
     fetch(e.request)
       .then((networkResponse) => {
-        return caches.open(CACHE_NAME).then((cache) => {
-          cache.put(e.request, networkResponse.clone());
-          return networkResponse;
-        });
+        if (networkResponse && networkResponse.ok) {
+          const clone = networkResponse.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(e.request, clone));
+        }
+        return networkResponse;
       })
       .catch(() => caches.match(e.request))
   );
